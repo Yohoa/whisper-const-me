@@ -83,6 +83,9 @@ namespace
 		TranscribeBufferObj buffer;
 		CComAutoCriticalSection critSec;
 		AudioBuffer pcm;
+		// While a transcribe job is running and the working buffer is already full, the most recent audio is
+		// accumulated here (capped to maxDuration) instead of being discarded, so it can be transcribed next.
+		AudioBuffer stalled;
 		AudioBuffer::pfnAppendSamples pfnAppendSamples = nullptr;
 		int64_t pcmStartTime = 0;
 		int64_t nextSampleTime = 0;
@@ -125,7 +128,8 @@ namespace
 		HRESULT workCallback();
 		static void __stdcall callbackStatic( PTP_CALLBACK_INSTANCE Instance, PVOID pv, PTP_WORK Work );
 
-		HRESULT readSample( bool discard );
+		// Read one source sample. When target is null, the audio is discarded (only the clock is advanced).
+		HRESULT readSample( AudioBuffer* target );
 
 		// Run voice detection on the data in pcm.mono vector.
 		// When not detected, return 0. When detected, return last frame index where it is detected.
@@ -218,20 +222,32 @@ namespace
 			CHECK( hr );
 			if( S_OK != hr )
 			{
-				// Still stalled, discard the upcoming sample
-				return readSample( true );
+				// The previous transcribe job is still running.
+				// Rather than discarding the incoming audio, keep accumulating it into a separate buffer
+				// so it can be transcribed next. Cap the buffer to maxDuration by dropping the oldest samples,
+				// which bounds memory use and prefers the most recent speech over stale audio.
+				CHECK( readSample( &stalled ) );
+				if( stalled.mono.size() > captureParams.maxDuration )
+					stalled.dropFront( stalled.mono.size() - captureParams.maxDuration );
+				return S_OK;
 			}
 			else
 			{
-				// The postponed task has completed by now, no longer stalled
-				// Move the current PCM buffer to the transcribe thread
+				// The postponed task has completed by now, no longer stalled.
+				// Submit the chunk that triggered the stall, then promote the audio captured during the stall
+				// to be the working buffer so it gets transcribed next instead of being lost.
+				CHECK( postPoolWork() );
 				CHECK( clearStateFlag( eCaptureStatus::Stalled ) );
-				return postPoolWork();
+				pcm.swap( stalled );
+				stalled.clear();
+				pcmStartTime = nextSampleTime - (int64_t)pcm.mono.size();
+				vad.clear();
+				return S_OK;
 			}
 		}
 
 		const size_t oldSamples = pcm.mono.size();
-		CHECK( readSample( false ) );
+		CHECK( readSample( &pcm ) );
 		const size_t newSamples = pcm.mono.size();
 
 		const size_t lastVoiceFrame = detectVoice();
@@ -287,7 +303,7 @@ namespace
 		return S_OK;
 	}
 
-	HRESULT Capture::readSample( bool discard )
+	HRESULT Capture::readSample( AudioBuffer* target )
 	{
 		while( true )
 		{
@@ -330,11 +346,11 @@ namespace
 			{
 				assert( 0 == ( cbBuffer % sizeof( float ) ) );
 				const size_t countFloats = cbBuffer / sizeof( float );
-				if( !discard )
+				if( nullptr != target )
 				{
-					const size_t prevSize = pcm.mono.size();
-					( pcm.*pfnAppendSamples )( pAudioData, countFloats );
-					const size_t newSize = pcm.mono.size();
+					const size_t prevSize = target->mono.size();
+					( target->*pfnAppendSamples )( pAudioData, countFloats );
+					const size_t newSize = target->mono.size();
 					this->nextSampleTime += ( newSize - prevSize );
 				}
 				else

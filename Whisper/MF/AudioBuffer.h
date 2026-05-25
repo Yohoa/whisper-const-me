@@ -43,5 +43,16 @@ namespace Whisper
 			if( !stereo.empty() )
 				stereo.resize( len * 2 );
 		}
+
+		// Drop the oldest `count` samples, keeping the most recent ones
+		void dropFront( size_t count )
+		{
+			if( count == 0 )
+				return;
+			assert( count <= mono.size() );
+			mono.erase( mono.begin(), mono.begin() + count );
+			if( !stereo.empty() )
+				stereo.erase( stereo.begin(), stereo.begin() + count * 2 );
+		}
 	};
 }
