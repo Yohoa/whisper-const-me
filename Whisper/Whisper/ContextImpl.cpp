@@ -449,6 +449,34 @@ public:
 	}
 };
 
+// Greedy decoding sometimes collapses into endlessly repeating a short phrase; this is a common Whisper
+// hallucination. Returns true when the tail of the text-token sequence is `minReps` or more repetitions of a
+// cycle of period 1..maxPeriod. Kept deliberately conservative so genuine emphatic repetition isn't dropped.
+static bool isDegenerateRepetition( const std::vector<int>& text )
+{
+	constexpr int maxPeriod = 8;
+	constexpr int minReps = 6;
+	const int n = (int)text.size();
+	for( int p = 1; p <= maxPeriod; p++ )
+	{
+		const int span = p * minReps;
+		if( span > n )
+			break;
+		bool cycle = true;
+		for( int k = n - span; k < n - p; k++ )
+		{
+			if( text[ k ] != text[ k + p ] )
+			{
+				cycle = false;
+				break;
+			}
+		}
+		if( cycle )
+			return true;
+	}
+	return false;
+}
+
 HRESULT COMLIGHTCALL ContextImpl::runFullImpl( const sFullParams& params, const sProgressSink& progress, iSpectrogram& mel )
 {
 	auto ts = device.setForCurrentThread();
@@ -681,6 +709,23 @@ HRESULT COMLIGHTCALL ContextImpl::runFullImpl( const sFullParams& params, const 
 
 		// shrink down to result_len
 		tokens_cur.resize( result_len );
+
+		// Drop segments that collapsed into a repetition loop, a common hallucination of greedy decoding.
+		// The repeated tokens are also kept out of prompt_past so the artifact isn't reinforced downstream.
+		{
+			std::vector<int> textTokens;
+			textTokens.reserve( tokens_cur.size() );
+			for( const auto& r : tokens_cur )
+				if( r.id < vocab.token_eot )
+					textTokens.push_back( r.id );
+
+			if( isDegenerateRepetition( textTokens ) )
+			{
+				logWarning( u8"%s: skipping a repetitive (hallucinated) segment", __func__ );
+				seek += std::max( seek_delta, 100 );
+				continue;
+			}
+		}
 
 		for( const auto& r : tokens_cur )
 			prompt_past.push_back( r.id );
